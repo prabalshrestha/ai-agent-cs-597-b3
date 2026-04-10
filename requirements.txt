@@ -1,0 +1,11 @@
+dotenv
+fastapi
+langchain
+langchain-aws
+langchain-google-genai
+langchain-ollama
+langchain-openai
+langgraph
+pydantic
+uvicorn
+websockets
