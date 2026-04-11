@@ -71,6 +71,9 @@ CARD DISTRIBUTION:
 CRITICAL THREATS:
 {threats}
 
+DISTANCES FROM {current_role} (steps needed to reach key tiles):
+{distance_info}
+
 RECENT EVENTS:
 {game_history}
 
@@ -79,6 +82,11 @@ RECENT EVENTS:
 Current player: {current_role} (on {current_tile})
 {role_ability}
 Actions remaining: {actions_remaining}
+
+MOVEMENT CONSTRAINT: Each "step" costs 1 action and moves to an ADJACENT tile only.
+Check the DISTANCES table above. If a tile is N steps away, it takes N actions to walk there.
+With {actions_remaining} action(s), the player can walk at most {actions_remaining} step(s) and have 0 left for other actions.
+Plan actions that FIT within {actions_remaining} total. Do not suggest walking to a tile that takes more steps than available.
 
 Produce a strategy brief for {current_role}. Be SPECIFIC:
 1. What is the single most important thing this player should do right now?
@@ -98,13 +106,13 @@ SUB_AGENT_SYSTEM = """You are the {role} in a game of Forbidden Island. You must
 
 AVAILABLE ACTIONS:
 - step: Move to an adjacent tile. Requires: tile
-- moveto: Special movement. Requires: tile (and role for navigator moving another player)
+- moveto: Special movement. Requires: tile (and target_player for navigator moving another player)
 - shore: Shore up a flooded tile (your tile or adjacent). Requires: tile
-- give: Give a treasure card to a teammate. Requires: BOTH card AND role
+- give: Give a treasure card to a teammate. Requires: BOTH card AND target_player
 - collect: Capture a treasure (need 4 matching cards on a matching tile). Requires: treasure
 
 CRITICAL FORMAT RULES:
-- For "give" you MUST set BOTH card="exact card name" AND role="teammate_role". Example: type="give", card="The Crystal of Fire", role="pilot". A give without BOTH card and role will FAIL.
+- For "give" you MUST set BOTH card="exact card name" AND target_player="teammate_role". Example: type="give", card="The Crystal of Fire", target_player="pilot". A give without BOTH card and target_player will FAIL.
 - For "step" you can ONLY move to tiles in YOUR ADJACENT TILES list.
 - For "shore" you can ONLY shore tiles in YOUR SHORABLE TILES list.
 - For "collect" you MUST be on a matching treasure tile with 4 matching cards.
@@ -137,7 +145,7 @@ STRATEGY BRIEF FROM COORDINATOR:
 ---
 
 Follow the coordinator's strategy. Choose exactly {actions_remaining} action(s).
-If the coordinator says to "give", you MUST set BOTH card and role fields. Example: type="give", card="The Crystal of Fire", role="pilot"
+If the coordinator says to "give", you MUST set BOTH card and target_player fields. Example: type="give", card="The Crystal of Fire", target_player="pilot"
 If the coordinator says to move somewhere, use the exact tile name from YOUR ADJACENT TILES.
 If the coordinator's suggested tile isn't in your adjacent list, pick the closest one that moves you in the right direction."""
 
@@ -256,6 +264,69 @@ def _get_shorable_tiles(obs, position, role):
         if t and t["state"] == "flooded":
             result.append(t["name"])
     return result
+
+
+def _compute_distances(obs, position, role):
+    """BFS to find shortest step count from position to every non-sunk tile."""
+    tile_map = {tuple(t["position"]): t for t in obs["tiles"]}
+    start = tuple(position)
+    distances = {start: 0}
+    queue = [start]
+
+    moves = [(0, 1), (0, -1), (1, 0), (-1, 0)]
+    if role == "explorer":
+        moves += [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+
+    while queue:
+        cur = queue.pop(0)
+        for dr, dc in moves:
+            nxt = (cur[0] + dr, cur[1] + dc)
+            if nxt in distances:
+                continue
+            t = tile_map.get(nxt)
+            if t and t["state"] != "sunk":
+                distances[nxt] = distances[cur] + 1
+                queue.append(nxt)
+
+    result = {}
+    for pos, dist in distances.items():
+        t = tile_map.get(pos)
+        if t:
+            result[t["name"]] = dist
+    return result
+
+
+def _build_distance_info(obs, role, position):
+    """Build a text section showing step distances to important tiles."""
+    distances = _compute_distances(obs, position, role)
+
+    key_tiles = set()
+    key_tiles.add("Fools Landing")
+    for t_name, tile_names in TREASURE_TILES.items():
+        key = TREASURE_KEY_MAP[t_name]
+        if not obs["treasures"].get(key, False):
+            for tn in tile_names:
+                tile = next((t for t in obs["tiles"] if t["name"] == tn), None)
+                if tile and tile["state"] != "sunk":
+                    key_tiles.add(tn)
+
+    for p in obs["players"]:
+        if p["role"] != role:
+            key_tiles.add(p["tile"])
+
+    lines = []
+    for tile_name in sorted(key_tiles):
+        d = distances.get(tile_name)
+        if d is not None:
+            tag = "(HERE)" if d == 0 else f"{d} step(s)"
+            lines.append(f"  {tile_name}: {tag}")
+        else:
+            lines.append(f"  {tile_name}: UNREACHABLE")
+
+    if role == "pilot":
+        lines.append("  (Pilot can fly to any non-sunk tile in 1 action)")
+
+    return "\n".join(lines)
 
 
 def _build_card_distribution(obs):
@@ -409,6 +480,8 @@ def build_orchestrator_prompt(role, obs, goals, history=None):
 
     actions_remaining = obs.get("phase_state", {}).get("action", 0)
 
+    dist_info = _build_distance_info(obs, role, me["position"])
+
     system = ORCHESTRATOR_SYSTEM
     human = ORCHESTRATOR_HUMAN.format(
         water_level=obs["water_level"],
@@ -420,6 +493,7 @@ def build_orchestrator_prompt(role, obs, goals, history=None):
         treasure_tile_status=_build_treasure_tile_status(obs),
         card_distribution=_build_card_distribution(obs),
         threats=_build_threats(obs),
+        distance_info=dist_info,
         game_history=_format_history(history),
         current_role=role,
         current_tile=me["tile"],
@@ -479,7 +553,7 @@ def build_action_prompt(role, obs, strategy_brief, history=None):
             "- YOUR OWN movement uses 'step' (adjacent only). "
             "Do NOT use 'moveto' to move yourself.\n"
             "- 'moveto' is ONLY for moving OTHER players. "
-            "You MUST specify role (the teammate) AND tile (their destination)."
+            "You MUST specify target_player (the teammate role) AND tile (their destination)."
         )
     elif role == "diver":
         extra_rules = (

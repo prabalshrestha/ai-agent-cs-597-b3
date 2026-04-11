@@ -16,7 +16,8 @@ sys.modules["lib.chatlib"] = _stub_chatlib
 
 from agents import (
     ActionItem, ActionResponse,
-    _to_game_actions, _count_cards, _safe_discard_choice, _validate_discard,
+    _to_game_actions, _extract_give_recipient,
+    _count_cards, _safe_discard_choice, _validate_discard,
     _fix_collect_positions,
 )
 from lib.events import GameAction
@@ -50,7 +51,7 @@ class TestToGameActionsBasic:
 
     def test_give_action(self):
         resp = ActionResponse(actions=[
-            ActionItem(type="give", role="pilot", card="The Crystal of Fire"),
+            ActionItem(type="give", target_player="pilot", card="The Crystal of Fire"),
         ])
         result = _to_game_actions(resp, "messenger")
         assert len(result) == 1
@@ -71,7 +72,7 @@ class TestToGameActionsBasic:
         resp = ActionResponse(actions=[
             ActionItem(type="shore", tile="Fools Landing"),
             ActionItem(type="step", tile="Bronze Gate"),
-            ActionItem(type="give", role="diver", card="The Earth Stone"),
+            ActionItem(type="give", target_player="diver", card="The Earth Stone"),
         ])
         result = _to_game_actions(resp, "engineer")
         assert len(result) == 3
@@ -130,7 +131,7 @@ class TestNavigatorMoveto:
 
     def test_navigator_moveto_with_role_and_tile(self):
         resp = ActionResponse(actions=[
-            ActionItem(type="moveto", role="engineer", tile="Cave of Embers"),
+            ActionItem(type="moveto", target_player="engineer", tile="Cave of Embers"),
         ])
         result = _to_game_actions(resp, "navigator")
         assert len(result) == 1
@@ -142,21 +143,19 @@ class TestNavigatorMoveto:
     def test_navigator_moveto_without_tile_is_filtered(self):
         """moveto with role but no tile should be rejected by the guard."""
         resp = ActionResponse(actions=[
-            ActionItem(type="moveto", role="diver"),
+            ActionItem(type="moveto", target_player="diver"),
         ])
         result = _to_game_actions(resp, "navigator")
         assert len(result) == 0
 
     def test_navigator_moveto_without_role_is_filtered(self):
-        """moveto without role but with tile for navigator self-move is just
-        treated as a regular moveto (navigator moving self)."""
+        """moveto without target_player and no brief is filtered: navigator must
+        always specify who to move via moveto."""
         resp = ActionResponse(actions=[
             ActionItem(type="moveto", tile="Gold Gate"),
         ])
         result = _to_game_actions(resp, "navigator")
-        assert len(result) == 1
-        assert result[0].player == "navigator"
-        assert result[0].args == {"tile": "Gold Gate"}
+        assert len(result) == 0
 
     def test_navigator_step_is_not_converted(self):
         """Navigator's own step should stay as step, unlike pilot."""
@@ -169,8 +168,8 @@ class TestNavigatorMoveto:
 
     def test_navigator_multiple_moveto_targets(self):
         resp = ActionResponse(actions=[
-            ActionItem(type="moveto", role="pilot", tile="Fools Landing"),
-            ActionItem(type="moveto", role="diver", tile="Coral Palace"),
+            ActionItem(type="moveto", target_player="pilot", tile="Fools Landing"),
+            ActionItem(type="moveto", target_player="diver", tile="Coral Palace"),
             ActionItem(type="step", tile="Bronze Gate"),
         ])
         result = _to_game_actions(resp, "navigator")
@@ -213,7 +212,7 @@ class TestActionValidation:
 
     def test_give_without_card_filtered(self):
         resp = ActionResponse(actions=[
-            ActionItem(type="give", role="pilot"),
+            ActionItem(type="give", target_player="pilot"),
         ])
         result = _to_game_actions(resp, "messenger")
         assert len(result) == 0
@@ -238,12 +237,53 @@ class TestActionValidation:
             ActionItem(type="shore", tile="Fools Landing"),
             ActionItem(type="moveto"),  # invalid
             ActionItem(type="step", tile="Bronze Gate"),
-            ActionItem(type="give", role="pilot"),  # invalid (no card)
+            ActionItem(type="give", target_player="pilot"),  # invalid (no card)
         ])
         result = _to_game_actions(resp, "navigator")
         assert len(result) == 2
         assert result[0].type == "shore"
         assert result[1].type == "step"
+
+
+# ---------------------------------------------------------------------------
+# _extract_give_recipient: strategy brief parsing recovery
+# ---------------------------------------------------------------------------
+
+class TestExtractGiveRecipient:
+    def test_extracts_role_from_brief(self):
+        brief = "ACTIONS:\n  1. give The Statue of Wind to diver\n  2. shore Fools Landing"
+        assert _extract_give_recipient("The Statue of Wind", brief) == "diver"
+
+    def test_extracts_pilot_from_brief(self):
+        brief = "PRIORITY: Give The Crystal of Fire to pilot"
+        assert _extract_give_recipient("The Crystal of Fire", brief) == "pilot"
+
+    def test_returns_none_when_no_give_line(self):
+        brief = "ACTIONS:\n  1. shore Fools Landing\n  2. step to Bronze Gate"
+        assert _extract_give_recipient("The Earth Stone", brief) is None
+
+    def test_returns_none_on_empty_brief(self):
+        assert _extract_give_recipient("The Earth Stone", "") is None
+
+    def test_give_without_role_recovers_from_brief(self):
+        """When target_player is None but brief has 'give X to diver', give should succeed."""
+        brief = "ACTIONS:\n  1. give The Statue of Wind to diver"
+        resp = ActionResponse(actions=[
+            ActionItem(type="give", card="The Statue of Wind"),
+        ])
+        result = _to_game_actions(resp, "engineer", strategy_brief=brief)
+        assert len(result) == 1
+        assert result[0].type == "give"
+        assert result[0].args["role"] == "diver"
+        assert result[0].args["card"] == "The Statue of Wind"
+
+    def test_give_without_role_still_filtered_when_brief_empty(self):
+        """With no brief and no target_player, give must still be dropped."""
+        resp = ActionResponse(actions=[
+            ActionItem(type="give", card="The Earth Stone"),
+        ])
+        result = _to_game_actions(resp, "messenger", strategy_brief="")
+        assert len(result) == 0
 
 
 # ---------------------------------------------------------------------------
