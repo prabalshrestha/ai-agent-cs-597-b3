@@ -29,7 +29,6 @@ class GameState(AgentState):
     actions_taken_this_turn: int
     interactive: bool
     game_history: list
-    strategy_brief: str
 
 #--------------------------------------------------------------------------------------------------
 # Schema structure for model responses

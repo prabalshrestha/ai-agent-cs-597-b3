@@ -1,15 +1,14 @@
 #****************************************************************************
 # agents.py - Forbidden Island multi-agent app llm agents
-# v2 - Orchestrator + Sub-agent architecture
+# v3 - Single-agent architecture with rich context + guards
 # Boise State University CS 497
 # Dr. Henderson
 # Spring 2026
 #
-# Two-tier agent system:
-#   1. Orchestrator: sees full game state, produces strategy brief
-#   2. Sub-agent: receives strategy brief, picks exact game actions
+# Each agent gets full game state in one LLM call: adjacent tiles,
+# distances, teammates on tile, collect alerts, threats.
 #----------------------------------------------------------------------------
-import random
+import re
 from typing import List, Literal, Optional
 
 from dotenv import load_dotenv
@@ -27,29 +26,22 @@ from lib.events import GameAction
 # Pydantic models for structured LLM output
 # ---------------------------------------------------------------------------
 
-class StrategyBrief(BaseModel):
-    """The orchestrator's strategy assessment and instructions."""
-    situation: str = Field(description="1-2 sentence assessment of the current game situation")
-    priority: str = Field(description="The single most important objective this turn")
-    actions: List[str] = Field(description="Ordered list of specific actions to take, e.g. 'step to Cave of Embers', 'collect The Crystal of Fire'")
-    reasoning: str = Field(description="Why these actions matter for winning the game")
-
-
 class ActionItem(BaseModel):
     """A single game action the agent wants to take."""
     type: Literal["step", "moveto", "shore", "give", "discard", "collect"] = Field(
         description="Action type: step (adjacent move), moveto (special move), shore (fix flooded tile), give (give card), collect (capture treasure)"
     )
     tile: Optional[str] = Field(default=None, description="Tile name, REQUIRED for step/moveto/shore")
-    target_player: Optional[str] = Field(default=None, description="REQUIRED for give: the teammate to give the card to, e.g. 'pilot', 'engineer', 'diver', 'navigator', 'messenger', 'explorer'. Also the teammate to move for navigator moveto.")
-    card: Optional[str] = Field(default=None, description="REQUIRED for give: the exact card name to give, e.g. 'The Crystal of Fire'")
+    give_details: Optional[str] = Field(default=None, description="REQUIRED for give: '<card name> to <teammate role>', e.g. 'The Crystal of Fire to pilot'")
+    card: Optional[str] = Field(default=None, description="Card name (alternative to give_details for give actions)")
+    target_player: Optional[str] = Field(default=None, description="For navigator moveto: the teammate to move, e.g. 'pilot'. Also used as give recipient if give_details not provided.")
     treasure: Optional[str] = Field(default=None, description="REQUIRED for collect: the treasure name")
     row: Optional[int] = Field(default=None, description="Row for collect actions")
     col: Optional[int] = Field(default=None, description="Col for collect actions")
 
 
 class ActionResponse(BaseModel):
-    """The sub-agent's chosen actions for this turn."""
+    """The agent's chosen actions for this turn."""
     actions: List[ActionItem] = Field(description="List of 1-3 actions to take this turn")
 
 
@@ -63,7 +55,6 @@ class DiscardResponse(BaseModel):
 # ---------------------------------------------------------------------------
 load_dotenv()
 _chat = chatlib.get_chat_model()
-_orchestrator_llm = _chat.llm.with_structured_output(StrategyBrief)
 _action_llm = _chat.llm.with_structured_output(ActionResponse)
 _discard_llm = _chat.llm.with_structured_output(DiscardResponse)
 
@@ -77,51 +68,11 @@ TREASURE_NAMES = {
     "The Earth Stone", "The Ocean's Chalice",
 }
 
-
 _VALID_ROLES = {"messenger", "navigator", "engineer", "pilot", "diver", "explorer"}
 
 
-def _extract_give_recipient(card: str, strategy_brief: str) -> Optional[str]:
-    """Parse 'give <card> to <role>' from the strategy brief text."""
-    import re
-    if not strategy_brief:
-        return None
-    for line in strategy_brief.splitlines():
-        line_l = line.lower()
-        if "give" not in line_l:
-            continue
-        m = re.search(r"\bto\s+(\w+)\b", line_l)
-        if m and m.group(1) in _VALID_ROLES:
-            return m.group(1)
-    return None
-
-
-def _extract_nav_moveto(strategy_brief: str) -> tuple:
-    """Parse 'moveto <role> to <tile>' or 'move <role> to <tile>' from brief."""
-    import re
-    if not strategy_brief:
-        return None, None
-    for line in strategy_brief.splitlines():
-        line_l = line.lower()
-        if "moveto" not in line_l and "move" not in line_l:
-            continue
-        # Match patterns like "moveto engineer to Gold Gate" or "move the engineer to Gold Gate"
-        for role in _VALID_ROLES:
-            if role in line_l:
-                # Extract tile name after "to" following the role
-                m = re.search(rf"{role}\s+to\s+(.+?)(?:\s*$|\s*,|\s*\.)", line_l)
-                if not m:
-                    m = re.search(r"\bto\s+([A-Z][A-Za-z ]+?)(?:\s*$|\s*,|\s*\.)", line)
-                if m:
-                    tile = m.group(1).strip().title()
-                    return role, tile
-    return None, None
-
-
-def _to_game_actions(response: ActionResponse, role: str, strategy_brief: str = "",
-                     obs: dict = None) -> list:
+def _to_game_actions(response: ActionResponse, role: str, obs: dict = None) -> list:
     """Convert Pydantic ActionResponse into a list of GameAction objects."""
-    # Build a map of player location for co-location checks
     player_tiles: dict = {}
     if obs:
         for p in obs.get("players", []):
@@ -148,20 +99,12 @@ def _to_game_actions(response: ActionResponse, role: str, strategy_brief: str = 
         if role == "pilot" and action_type == "step":
             action_type = "moveto"
 
-        # navigator moveto moves another player; target_player holds who to move
+        # Navigator moveto moves another player
         if role == "navigator" and action_type == "moveto":
-            nav_target = item.target_player
-            if not nav_target:
-                # Recovery: parse "moveto <role> to <tile>" from the brief
-                nav_target, nav_tile = _extract_nav_moveto(strategy_brief)
-                if nav_target:
-                    print(f"[GUARD ] Recovered navigator moveto target from brief: {nav_target} -> {nav_tile}")
-                    if nav_tile and "tile" not in args:
-                        args["tile"] = nav_tile
-            if nav_target:
-                action_player = nav_target
+            if item.target_player:
+                action_player = item.target_player
             else:
-                print(f"[GUARD ] Skipping invalid navigator moveto: no target player")
+                print(f"[GUARD ] Skipping invalid navigator moveto: no target_player")
                 continue
         elif item.target_player is not None:
             args["role"] = item.target_player
@@ -169,24 +112,28 @@ def _to_game_actions(response: ActionResponse, role: str, strategy_brief: str = 
         if action_type in ("step", "moveto", "shore") and "tile" not in args:
             print(f"[GUARD ] Skipping invalid {action_type}: no tile specified")
             continue
+
         if action_type == "give":
-            # Recovery: LLM sometimes puts card name in tile field
+            # Parse give_details: "The Crystal of Fire to pilot"
+            if item.give_details:
+                m = re.match(r"(.+?)\s+to\s+(\w+)\s*$", item.give_details.strip(), re.IGNORECASE)
+                if m:
+                    args["card"] = m.group(1).strip()
+                    args["role"] = m.group(2).strip().lower()
+                else:
+                    # Maybe just a card name without "to <role>"
+                    args.setdefault("card", item.give_details.strip())
+            # Fallback: LLM sometimes puts values in other fields
             if "card" not in args and item.tile and item.tile in TREASURE_NAMES:
                 args["card"] = item.tile
-            # Recovery: LLM sometimes puts card in treasure field
             if "card" not in args and item.treasure and item.treasure in TREASURE_NAMES:
                 args["card"] = item.treasure
-            # Recovery: LLM sometimes puts recipient role in tile field
+            if "role" not in args and item.target_player:
+                args["role"] = item.target_player
             if "role" not in args and item.tile and item.tile.lower() in _VALID_ROLES:
                 args["role"] = item.tile.lower()
-            # Recovery: parse "give X to ROLE" from the strategy brief text
-            if "role" not in args and "card" in args:
-                inferred = _extract_give_recipient(args["card"], strategy_brief)
-                if inferred:
-                    args["role"] = inferred
-                    print(f"[GUARD ] Recovered give recipient from brief: {inferred}")
             if "card" not in args or "role" not in args:
-                print(f"[GUARD ] Skipping invalid give: missing card={args.get('card')} or role={args.get('role')} (raw: tile={item.tile}, card={item.card}, target_player={item.target_player}, treasure={item.treasure})")
+                print(f"[GUARD ] Skipping invalid give: missing card={args.get('card')} or role={args.get('role')} (give_details={item.give_details})")
                 continue
             # Co-location check: messenger can give remotely, others cannot
             recipient = args["role"]
@@ -195,6 +142,7 @@ def _to_game_actions(response: ActionResponse, role: str, strategy_brief: str = 
                 if recipient_tile and recipient_tile != my_tile:
                     print(f"[GUARD ] Skipping give to {recipient}: not on same tile ({my_tile} vs {recipient_tile})")
                     continue
+
         if action_type == "collect" and "treasure" not in args:
             print(f"[GUARD ] Skipping invalid collect: no treasure specified")
             continue
@@ -225,6 +173,79 @@ def _fix_collect_positions(actions, me, obs=None):
         else:
             fixed.append(a)
     return fixed
+
+
+def _fix_step_targets(actions, role, obs):
+    """If a step targets a non-adjacent tile, redirect to the best adjacent tile toward it."""
+    me = next(p for p in obs["players"] if p["role"] == role)
+    tile_map = {t["name"]: t for t in obs["tiles"]}
+    pos_map = {t["name"]: tuple(t["position"]) for t in obs["tiles"]}
+
+    if role == "pilot":
+        return actions
+
+    effective_pos = tuple(me["position"])
+    fixed = []
+    for a in actions:
+        if a.type in ("step", "moveto") and "tile" in a.args:
+            target_name = a.args["tile"]
+            target_tile = tile_map.get(target_name)
+            if not target_tile or target_tile["state"] == "sunk":
+                print(f"[GUARD ] Dropping {a.type} to {target_name} (tile sunk or missing)")
+                continue
+
+            target_pos = tuple(target_tile["position"])
+            adj = _get_adjacent_positions(effective_pos, role)
+            adj_tiles = {pos_map.get(t["name"]): t for t in obs["tiles"]
+                         if t["state"] != "sunk" and tuple(t["position"]) in adj}
+
+            if target_pos in adj or a.type == "moveto":
+                fixed.append(a)
+                effective_pos = target_pos
+            else:
+                best = _closest_adjacent(effective_pos, target_pos, adj_tiles)
+                if best:
+                    print(f"[GUARD ] Redirecting step from {target_name} to {best['name']} (toward target)")
+                    fixed.append(GameAction(type=a.type, player=a.player, args={**a.args, "tile": best["name"]}))
+                    effective_pos = tuple(best["position"])
+                else:
+                    fixed.append(a)
+        elif a.type == "shore" and "tile" in a.args:
+            shore_name = a.args["tile"]
+            shore_tile = tile_map.get(shore_name)
+            if not shore_tile or shore_tile["state"] != "flooded":
+                print(f"[GUARD ] Dropping shore of {shore_name} (not flooded)")
+                continue
+            shore_pos = tuple(shore_tile["position"])
+            adj_plus_self = _get_adjacent_positions(effective_pos, role) | {effective_pos}
+            if shore_pos in adj_plus_self:
+                fixed.append(a)
+            else:
+                print(f"[GUARD ] Dropping shore of {shore_name} (not adjacent from {effective_pos})")
+        else:
+            fixed.append(a)
+    return fixed
+
+
+def _get_adjacent_positions(pos, role):
+    r, c = pos
+    moves = {(r+1, c), (r-1, c), (r, c+1), (r, c-1)}
+    if role == "explorer":
+        moves |= {(r+1, c+1), (r+1, c-1), (r-1, c+1), (r-1, c-1)}
+    return moves
+
+
+def _closest_adjacent(current_pos, target_pos, adj_tiles):
+    best = None
+    best_dist = float("inf")
+    for pos, tile in adj_tiles.items():
+        if pos is None:
+            continue
+        dist = abs(pos[0] - target_pos[0]) + abs(pos[1] - target_pos[1])
+        if dist < best_dist:
+            best_dist = dist
+            best = tile
+    return best
 
 
 def _count_cards(cards):
@@ -300,123 +321,18 @@ def _validate_discard(llm_choice: str, me, obs) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Orchestrator: produces strategy brief
+# Action handler: single LLM call
 # ---------------------------------------------------------------------------
 
-def get_strategy_brief(game, obs, goals, role, history) -> str:
-    """Call the orchestrator LLM to get a strategy brief for the current player."""
+def _handle_action(game, obs, goals, role, history=None) -> dict:
+    """Single LLM call with full game context."""
     try:
-        system, human = prompts.build_orchestrator_prompt(role, obs, goals, history)
-        brief: StrategyBrief = _orchestrator_llm.invoke([
-            SystemMessage(content=system),
-            HumanMessage(content=human),
-        ])
-        formatted = (
-            f"SITUATION: {brief.situation}\n"
-            f"PRIORITY: {brief.priority}\n"
-            f"ACTIONS:\n" + "\n".join(f"  {i+1}. {a}" for i, a in enumerate(brief.actions)) + "\n"
-            f"REASONING: {brief.reasoning}"
-        )
-        print(f"[STRAT ] {role} strategy: {brief.priority}")
-        return formatted
-    except Exception as e:
-        print(f"[STRAT ] Orchestrator error for {role}: {e}")
-        return "No strategy available. Use your best judgment: prioritize collecting treasures, shoring critical tiles, and consolidating cards."
-
-
-# ---------------------------------------------------------------------------
-# Movement validation: redirect non-adjacent step targets
-# ---------------------------------------------------------------------------
-
-def _fix_step_targets(actions, role, obs):
-    """If a step/shore targets a non-adjacent tile, redirect to the best adjacent tile toward it."""
-    me = next(p for p in obs["players"] if p["role"] == role)
-    tile_map = {t["name"]: t for t in obs["tiles"]}
-    pos_map = {t["name"]: tuple(t["position"]) for t in obs["tiles"]}
-
-    if role == "pilot":
-        return actions
-
-    effective_pos = tuple(me["position"])
-    fixed = []
-    for a in actions:
-        if a.type in ("step", "moveto") and "tile" in a.args:
-            target_name = a.args["tile"]
-            target_tile = tile_map.get(target_name)
-            if not target_tile or target_tile["state"] == "sunk":
-                print(f"[GUARD ] Dropping {a.type} to {target_name} (tile sunk or missing)")
-                continue
-
-            target_pos = tuple(target_tile["position"])
-            adj = _get_adjacent_positions(effective_pos, role)
-            adj_tiles = {pos_map.get(t["name"]): t for t in obs["tiles"]
-                         if t["state"] != "sunk" and tuple(t["position"]) in adj}
-
-            if target_pos in adj or a.type == "moveto":
-                fixed.append(a)
-                effective_pos = target_pos
-            else:
-                best = _closest_adjacent(effective_pos, target_pos, adj_tiles)
-                if best:
-                    print(f"[GUARD ] Redirecting step from {target_name} to {best['name']} (toward target)")
-                    from lib.events import GameAction as GA
-                    fixed.append(GA(type=a.type, player=a.player, args={**a.args, "tile": best["name"]}))
-                    effective_pos = tuple(best["position"])
-                else:
-                    fixed.append(a)
-        elif a.type == "shore" and "tile" in a.args:
-            shore_name = a.args["tile"]
-            shore_tile = tile_map.get(shore_name)
-            if not shore_tile or shore_tile["state"] != "flooded":
-                print(f"[GUARD ] Dropping shore of {shore_name} (not flooded)")
-                continue
-            shore_pos = tuple(shore_tile["position"])
-            adj_plus_self = _get_adjacent_positions(effective_pos, role) | {effective_pos}
-            if shore_pos in adj_plus_self:
-                fixed.append(a)
-            else:
-                print(f"[GUARD ] Dropping shore of {shore_name} (not adjacent from {effective_pos})")
-        else:
-            fixed.append(a)
-    return fixed
-
-
-def _get_adjacent_positions(pos, role):
-    """Return set of positions adjacent to pos for a given role."""
-    r, c = pos
-    moves = {(r+1, c), (r-1, c), (r, c+1), (r, c-1)}
-    if role == "explorer":
-        moves |= {(r+1, c+1), (r+1, c-1), (r-1, c+1), (r-1, c-1)}
-    return moves
-
-
-def _closest_adjacent(current_pos, target_pos, adj_tiles):
-    """Pick the adjacent tile that minimizes Manhattan distance to target."""
-    best = None
-    best_dist = float("inf")
-    for pos, tile in adj_tiles.items():
-        if pos is None:
-            continue
-        dist = abs(pos[0] - target_pos[0]) + abs(pos[1] - target_pos[1])
-        if dist < best_dist:
-            best_dist = dist
-            best = tile
-    return best
-
-
-# ---------------------------------------------------------------------------
-# Sub-agent: picks actions based on strategy brief
-# ---------------------------------------------------------------------------
-
-def _handle_action(game, obs, goals, role, strategy_brief, history=None) -> dict:
-    """Sub-agent uses the strategy brief to pick exact actions."""
-    try:
-        system, human = prompts.build_action_prompt(role, obs, strategy_brief, history)
+        system, human = prompts.build_action_prompt(role, obs, history)
         result: ActionResponse = _action_llm.invoke([
             SystemMessage(content=system),
             HumanMessage(content=human),
         ])
-        actions = _to_game_actions(result, role, strategy_brief, obs)
+        actions = _to_game_actions(result, role, obs)
         actions = _fix_step_targets(actions, role, obs)
         me = game.get_player(role)
         actions = _fix_collect_positions(actions, me, obs)
@@ -461,7 +377,6 @@ def _agent(state: GameState, role: str) -> dict:
     obs = state["obs"]
     goals = state["goals"]
     history = state.get("game_history", [])
-    strategy_brief = state.get("strategy_brief", "")
     me = game.get_player(role)
 
     home = game.get_tile(me.position)
@@ -470,7 +385,7 @@ def _agent(state: GameState, role: str) -> dict:
     if obs["phase"] == "discard":
         return _handle_discard(game, obs, role, history)
 
-    return _handle_action(game, obs, goals, role, strategy_brief, history)
+    return _handle_action(game, obs, goals, role, history)
 
 
 # ---------------------------------------------------------------------------

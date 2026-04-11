@@ -1,13 +1,13 @@
 #****************************************************************************
 # graph.py - Forbidden Island multi-agent app
-# v2 - Orchestrator + Sub-agent architecture
+# v3 - Single-agent architecture
 # Boise State University CS 497
 # Dr. Henderson
 # Spring 2026
 #
 # Graph flow:
-#   start_game -> turn -> action (build obs) -> orchestrator (strategy brief)
-#   -> [role agent] -> action_execution -> draw -> flood -> turn ...
+#   start_game -> turn -> action (build obs) -> [role agent]
+#   -> action_execution -> draw -> flood -> turn ...
 #----------------------------------------------------------------------------
 import json
 
@@ -19,7 +19,6 @@ from lib.events import EventType
 from lib.state import GameState
 
 from agents import messenger, navigator, engineer, pilot, diver, explorer
-from agents import get_strategy_brief
 
 # ---------------------------------------------------------------------------
 # Private state
@@ -98,19 +97,6 @@ def action(state: GameState) -> dict:
     return {"obs": obs, "goals": goals, "game_history": recent_history}
 
 
-def orchestrator(state: GameState) -> dict:
-    """Orchestrator node: produces a strategy brief for the current player."""
-    obs = state["obs"]
-    goals = state["goals"]
-    history = state.get("game_history", [])
-    player = _game.players[_game.current_player]
-    role = player.role
-
-    brief = get_strategy_brief(_game, obs, goals, role, history)
-    print(f"[BRIEF ] {role}:\n{brief}")
-    return {"strategy_brief": brief}
-
-
 def take_turn(state: GameState) -> str:
     """Route to the correct role agent."""
     player = _game.players[_game.current_player]
@@ -162,7 +148,6 @@ def build_graph():
     graph.add_node("start_game", start_game)
     graph.add_node("turn", turn)
     graph.add_node("action", action)
-    graph.add_node("orchestrator", orchestrator)
     graph.add_node("messenger", messenger)
     graph.add_node("navigator", navigator)
     graph.add_node("engineer", engineer)
@@ -184,12 +169,10 @@ def build_graph():
         "end":     END,
     })
 
-    # turn -> action (build obs/goals) -> orchestrator (strategy brief)
+    # turn -> action (build obs/goals) -> route to role agent
     graph.add_edge("turn", "action")
-    graph.add_edge("action", "orchestrator")
 
-    # orchestrator -> route to role agent
-    graph.add_conditional_edges("orchestrator", take_turn, {
+    graph.add_conditional_edges("action", take_turn, {
         "messenger": "messenger",
         "navigator": "navigator",
         "engineer":  "engineer",
